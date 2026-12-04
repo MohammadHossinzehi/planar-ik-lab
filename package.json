@@ -1,0 +1,17 @@
+{
+  "name": "planar-ik-lab",
+  "version": "1.0.0",
+  "description": "Inverse kinematics for planar chains and skeletons in zero dependency JS: analytic, CCD, FABRIK (incl. multi effector trees), Jacobian transpose and adaptive damped least squares, with joint limits.",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": "./src/index.js",
+  "bin": { "ik-bench": "bin/ik-bench.js" },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "bench": "node bin/ik-bench.js",
+    "demo": "node bin/serve.js"
+  },
+  "engines": { "node": ">=20" },
+  "keywords": ["inverse-kinematics", "fabrik", "ccd", "jacobian", "damped-least-squares", "robotics", "animation"],
+  "license": "MIT"
+}
