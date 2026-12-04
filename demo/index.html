@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>planar-ik-lab demo</title>
+<style>
+  :root { --bg: #0f1218; --panel: #171c25; --ink: #e6e9ef; --muted: #8b93a3; --accent: #6cc4ff; --line: #2a3140; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--ink); display: flex; min-height: 100vh; }
+  aside { width: 300px; padding: 18px; background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; }
+  main { flex: 1; position: relative; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+  h1 { font-size: 17px; margin: 0 0 4px; }
+  p.sub { margin: 0 0 16px; color: var(--muted); font-size: 12.5px; }
+  label { display: block; margin: 12px 0 4px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  select, input[type=range] { width: 100%; }
+  select { background: #0f1218; color: var(--ink); border: 1px solid var(--line); padding: 6px; border-radius: 6px; }
+  .row { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+  .row label { margin: 0; text-transform: none; letter-spacing: 0; color: var(--ink); font-size: 13.5px; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+  .tabs button { flex: 1; padding: 7px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: var(--ink); cursor: pointer; }
+  .tabs button.on { background: var(--accent); color: #05121c; border-color: var(--accent); font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; margin-top: 14px; font-variant-numeric: tabular-nums; font-size: 12.5px; }
+  td { padding: 3px 0; border-bottom: 1px solid var(--line); }
+  td:last-child { text-align: right; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 16px; }
+  @media (max-width: 720px) { body { flex-direction: column; } aside { width: 100%; border-right: 0; border-bottom: 1px solid var(--line); } main { height: 70vh; } }
+</style>
+</head>
+<body>
+<aside>
+  <h1>planar-ik-lab</h1>
+  <p class="sub">Drag anywhere to move the target. Every solve is warm started from the current pose, exactly like a game loop would use it.</p>
+  <div class="tabs"><button id="tabChain" class="on">Chain</button><button id="tabTree">Skeleton</button></div>
+
+  <div id="chainControls">
+    <label for="solver">Solver</label>
+    <select id="solver">
+      <option value="dls">Damped least squares (adaptive)</option>
+      <option value="fabrik">FABRIK</option>
+      <option value="ccd">Cyclic coordinate descent</option>
+      <option value="jacobian-transpose">Jacobian transpose</option>
+      <option value="analytic">Analytic (2 bones, or 3 with heading)</option>
+    </select>
+    <label for="bones">Bones: <span id="bonesOut"></span></label>
+    <input id="bones" type="range" min="2" max="12" value="6">
+    <label for="limits">Joint limit: <span id="limitsOut"></span></label>
+    <input id="limits" type="range" min="0" max="180" value="0" step="5">
+    <div class="row"><input id="orient" type="checkbox"><label for="orient">Constrain end heading</label></div>
+    <label for="heading">Heading: <span id="headingOut"></span></label>
+    <input id="heading" type="range" min="-180" max="180" value="0">
+    <div class="row"><input id="compare" type="checkbox"><label for="compare">Overlay all iterative solvers</label></div>
+    <table id="stats"></table>
+  </div>
+
+  <div id="treeControls" hidden>
+    <p class="sub">Multi end effector FABRIK. Drag near a hand or the head to move that target; the torso finds the compromise.</p>
+    <table id="treeStats"></table>
+  </div>
+  <p class="hint">Run <code>npm run bench</code> for the same comparison on 500 seeded targets.</p>
+</aside>
+<main><canvas id="view"></canvas></main>
+
+<script type="module">
+import { Chain, solve, Skeleton, fabrikTree } from '../src/index.js';
+
+const $ = (id) => document.getElementById(id);
+const canvas = $('view');
+const ctx = canvas.getContext('2d');
+const COLORS = { dls: '#6cc4ff', fabrik: '#ffb86c', ccd: '#b98cff', 'jacobian-transpose': '#7ee787', analytic: '#ff7b9c' };
+const NAMES = { dls: 'DLS', fabrik: 'FABRIK', ccd: 'CCD', 'jacobian-transpose': 'J transpose', analytic: 'Analytic' };
+
+let mode = 'chain';
+let scale = 80;
+let origin = { x: 0, y: 0 };
+const state = { target: { x: 2.2, y: 1.6 }, poses: {}, stats: {} };
+
+function resize() {
+  const r = canvas.getBoundingClientRect();
+  canvas.width = r.width * devicePixelRatio;
+  canvas.height = r.height * devicePixelRatio;
+  ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+  scale = Math.min(r.width, r.height) / 9;
+  origin = { x: r.width / 2, y: r.height * (mode === 'chain' ? 0.62 : 0.7) };
+  draw();
+}
+const toScreen = (p) => ({ x: origin.x + p.x * scale, y: origin.y - p.y * scale });
+const toWorld = (e) => {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left - origin.x) / scale, y: (origin.y - (e.clientY - r.top)) / scale };
+};
+
+// ---------- chain mode ----------
+function buildChain(angles) {
+  const n = +$('bones').value;
+  const lim = (+$('limits').value * Math.PI) / 180;
+  const lengths = Array.from({ length: n }, (_, i) => (3.6 * (1 - (0.5 * i) / n)) / (n * 0.75));
+  return new Chain({
+    lengths,
+    angles: angles && angles.length === n ? angles : lengths.map((_, i) => (i === 0 ? Math.PI / 2 : 0.15)),
+    limits: lim > 0 ? lengths.map(() => [-lim, lim]) : undefined,
+  });
+}
+
+function activeSolvers() {
+  return $('compare').checked ? ['dls', 'fabrik', 'ccd', 'jacobian-transpose'] : [$('solver').value];
+}
+
+function solveAll() {
+  const target = { ...state.target };
+  if ($('orient').checked) target.angle = (+$('heading').value * Math.PI) / 180;
+  for (const name of activeSolvers()) {
+    const chain = buildChain(state.poses[name]);
+    const t0 = performance.now();
+    let r;
+    try {
+      r = solve(chain, target, { solver: name });
+    } catch (err) {
+      state.stats[name] = { error: err.message };
+      continue;
+    }
+    const ms = performance.now() - t0;
+    state.poses[name] = r.angles;
+    state.stats[name] = { r, ms };
+  }
+  renderStats();
+  draw();
+}
+
+function renderStats() {
+  const rows = activeSolvers().map((name) => {
+    const s = state.stats[name];
+    if (!s) return '';
+    if (s.error) return `<tr><td colspan="2" style="color:#ff7b9c">${NAMES[name]}: ${s.error}</td></tr>`;
+    const { r, ms } = s;
+    return `<tr><td><span class="swatch" style="background:${COLORS[name]}"></span>${NAMES[name]}</td><td>${r.converged ? 'converged' : 'best effort'}</td></tr>
+      <tr><td>position error</td><td>${r.error.toExponential(2)}</td></tr>
+      ${r.orientationError ? `<tr><td>heading error</td><td>${r.orientationError.toExponential(2)} rad</td></tr>` : ''}
+      <tr><td>iterations / time</td><td>${r.iterations} / ${ms.toFixed(2)} ms</td></tr>`;
+  });
+  $('stats').innerHTML = rows.join('');
+}
+
+// ---------- skeleton mode ----------
+const skeleton = new Skeleton([
+  { name: 'pelvis', x: 0, y: 0 },
+  { name: 'spine', parent: 'pelvis', x: 0, y: 1 },
+  { name: 'chest', parent: 'spine', x: 0, y: 2 },
+  { name: 'neck', parent: 'chest', x: 0, y: 2.5 },
+  { name: 'head', parent: 'neck', x: 0, y: 3 },
+  { name: 'lShoulder', parent: 'chest', x: -0.6, y: 2.1 },
+  { name: 'lElbow', parent: 'lShoulder', x: -1.5, y: 1.8 },
+  { name: 'lHand', parent: 'lElbow', x: -2.3, y: 1.4 },
+  { name: 'rShoulder', parent: 'chest', x: 0.6, y: 2.1 },
+  { name: 'rElbow', parent: 'rShoulder', x: 1.5, y: 1.8 },
+  { name: 'rHand', parent: 'rElbow', x: 2.3, y: 1.4 },
+]);
+const treeTargets = { lHand: { x: -2.3, y: 1.4 }, rHand: { x: 2.3, y: 1.4 }, head: { x: 0, y: 3 } };
+let treePose = skeleton.positions.map((p) => ({ ...p }));
+let treeResult = null;
+let grabbed = null;
+
+function solveTree() {
+  const t0 = performance.now();
+  treeResult = fabrikTree(skeleton, treeTargets, { positions: treePose, tolerance: 1e-5 });
+  const ms = performance.now() - t0;
+  treePose = treeResult.positions;
+  $('treeStats').innerHTML = `<tr><td>max target error</td><td>${treeResult.error.toExponential(2)}</td></tr>
+    <tr><td>iterations / time</td><td>${treeResult.iterations} / ${ms.toFixed(2)} ms</td></tr>
+    <tr><td>status</td><td>${treeResult.converged ? 'all targets reached' : 'compromise'}</td></tr>`;
+  draw();
+}
+
+// ---------- drawing ----------
+function drawGrid(w, h) {
+  ctx.strokeStyle = '#1b212c';
+  ctx.lineWidth = 1;
+  for (let x = origin.x % scale; x < w; x += scale) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+  for (let y = origin.y % scale; y < h; y += scale) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+}
+
+function drawBones(pts, color, edges, alpha = 1) {
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 6;
+  ctx.lineCap = 'round';
+  for (const [a, b] of edges) {
+    const p = toScreen(pts[a]);
+    const q = toScreen(pts[b]);
+    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); ctx.stroke();
+  }
+  ctx.fillStyle = '#0f1218';
+  ctx.lineWidth = 2;
+  for (const p of pts) {
+    const s = toScreen(p);
+    ctx.beginPath(); ctx.arc(s.x, s.y, 5, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawTarget(t, angle) {
+  const s = toScreen(t);
+  ctx.strokeStyle = '#ff7b9c';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(s.x, s.y, 11, 0, 2 * Math.PI); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(s.x - 16, s.y); ctx.lineTo(s.x + 16, s.y); ctx.moveTo(s.x, s.y - 16); ctx.lineTo(s.x, s.y + 16); ctx.stroke();
+  if (angle !== undefined) {
+    ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x + Math.cos(angle) * 34, s.y - Math.sin(angle) * 34); ctx.stroke();
+  }
+}
+
+function draw() {
+  const w = canvas.width / devicePixelRatio;
+  const h = canvas.height / devicePixelRatio;
+  ctx.fillStyle = '#0f1218';
+  ctx.fillRect(0, 0, w, h);
+  drawGrid(w, h);
+  if (mode === 'chain') {
+    const chain = buildChain();
+    const reach = toScreen({ x: chain.reach, y: 0 }).x - origin.x;
+    ctx.strokeStyle = '#2a3140';
+    ctx.setLineDash([6, 6]);
+    ctx.beginPath(); ctx.arc(origin.x, origin.y, reach, 0, 2 * Math.PI); ctx.stroke();
+    ctx.setLineDash([]);
+    const many = activeSolvers().length > 1;
+    for (const name of activeSolvers()) {
+      if (!state.poses[name]) continue;
+      const pts = buildChain(state.poses[name]).positions();
+      drawBones(pts, COLORS[name], pts.slice(1).map((_, i) => [i, i + 1]), many ? 0.75 : 1);
+    }
+    drawTarget(state.target, $('orient').checked ? (+$('heading').value * Math.PI) / 180 : undefined);
+  } else {
+    const edges = skeleton.parent.map((p, i) => [p, i]).filter(([p]) => p >= 0);
+    drawBones(treePose, '#6cc4ff', edges);
+    for (const t of Object.values(treeTargets)) drawTarget(t);
+  }
+}
+
+// ---------- input ----------
+let dragging = false;
+canvas.addEventListener('pointerdown', (e) => {
+  dragging = true;
+  canvas.setPointerCapture(e.pointerId);
+  const w = toWorld(e);
+  if (mode === 'tree') {
+    let best = Infinity;
+    for (const [k, t] of Object.entries(treeTargets)) {
+      const d = Math.hypot(t.x - w.x, t.y - w.y);
+      if (d < best) { best = d; grabbed = k; }
+    }
+  }
+  move(w);
+});
+canvas.addEventListener('pointermove', (e) => dragging && move(toWorld(e)));
+canvas.addEventListener('pointerup', () => { dragging = false; grabbed = null; });
+
+function move(w) {
+  if (mode === 'chain') {
+    state.target = w;
+    solveAll();
+  } else if (grabbed) {
+    treeTargets[grabbed] = w;
+    solveTree();
+  }
+}
+
+function syncLabels() {
+  $('bonesOut').textContent = $('bones').value;
+  $('limitsOut').textContent = +$('limits').value === 0 ? 'none' : `±${$('limits').value}°`;
+  $('headingOut').textContent = `${$('heading').value}°`;
+}
+for (const id of ['solver', 'orient', 'heading', 'compare']) $(id).addEventListener('input', () => { syncLabels(); solveAll(); });
+for (const id of ['bones', 'limits']) $(id).addEventListener('input', () => { state.poses = {}; syncLabels(); solveAll(); });
+
+function setMode(m) {
+  mode = m;
+  $('tabChain').classList.toggle('on', m === 'chain');
+  $('tabTree').classList.toggle('on', m === 'tree');
+  $('chainControls').hidden = m !== 'chain';
+  $('treeControls').hidden = m !== 'tree';
+  resize();
+  if (m === 'chain') solveAll(); else solveTree();
+}
+$('tabChain').onclick = () => setMode('chain');
+$('tabTree').onclick = () => setMode('tree');
+addEventListener('resize', resize);
+syncLabels();
+resize();
+solveAll();
+</script>
+</body>
+</html>
